@@ -62,6 +62,9 @@ OR DAMAGE.
 %Include fbxtime.sip
 %Include fbxnamehandler.sip
 
+%Include fbxconnectionpoint.sip
+%Include fbxdualquaternion.sip
+
 %Include fbxio.sip
 %Include fbxmanager.sip
 %Include fbxdatatypes.sip
@@ -78,6 +81,7 @@ OR DAMAGE.
 %Include fbxbindingtableentry.sip
 %Include fbxgeometryconverter.sip
 %Include fbxweightedmapping.sip
+%Include fbxxref.sip
 
 %Include fbxlayer.sip
 %Include fbxlayerelement.sip
@@ -88,7 +92,6 @@ OR DAMAGE.
 %Include fbxperipheral.sip
 %Include fbxrenamingstrategy.sip
 %Include fbxobjectfilter.sip
-%Include fbxreader.sip
 %Include fbxanimcurvefilters.sip
 %Include fbxcontrolset.sip
 %Include fbxclassid.sip
