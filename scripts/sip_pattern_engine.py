@@ -281,6 +281,7 @@ def generate_convert_to_subclass_code(class_name: str, all_classes: dict) -> str
     """为类生成 %ConvertToSubClassCode 块。
 
     使用 SIP 中的 Is<T>() 模式检测所有具体子类。
+    必须使用 if/else if/else 链，因为 SIP 的转换逻辑是顺序匹配的。
     """
     # 找到所有直接继承自此类的类
     subclasses = []
@@ -294,11 +295,12 @@ def generate_convert_to_subclass_code(class_name: str, all_classes: dict) -> str
         return ""
 
     lines = ["%ConvertToSubClassCode"]
-    for sub in subclasses:
+    for i, sub in enumerate(subclasses):
         sub_name = sub.get("name", "")
-        base_name = sub_name.replace("Fbx", "")
-        # 使用 Is<Type>() 模式
-        lines.append(f"    if (sipCpp->Is<{sub_name}>())")
+        if i == 0:
+            lines.append(f"    if (sipCpp->Is<{sub_name}>())")
+        else:
+            lines.append(f"    else if (sipCpp->Is<{sub_name}>())")
         lines.append(f"        sipType = sipType_{sub_name};")
 
     lines.append("    else")
@@ -562,13 +564,12 @@ class SipPatternEngine:
             lines.append("protected:")
             lines.append(f"    virtual ~{class_name}();")
 
-        lines.append("};")
-
-        # 如果有 RTTI 需求，附加 %ConvertToSubClassCode
+        # %ConvertToSubClassCode 必须在类内部，在 }; 之前
         rtti_code = generate_convert_to_subclass_code(class_name, self.classes)
         if rtti_code:
-            lines.append("")
             lines.append(rtti_code)
+
+        lines.append("};")
 
         return "\n".join(lines)
 
@@ -577,6 +578,11 @@ class SipPatternEngine:
         """生成单个方法的 SIP 代码（模式感知）。"""
         name = m.get("name", "")
         if not name:
+            return None
+
+        # 跳过 C++ 隐式生成的运算符（FBX 类中通常 private/delete）
+        # 注意: operator==, operator!=, operator[] 等显式保留
+        if name.rstrip() in ("operator=", "operator&", "operator->"):
             return None
 
         # === 返回类型处理 ===
