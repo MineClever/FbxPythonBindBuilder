@@ -1,0 +1,44 @@
+# ── Python ──
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+*.egg
+
+# ── 构建产物 ──
+build/
+compile.bat
+*.pyd
+*.so
+*.dll
+*.lib
+*.exp
+*.obj
+*.manifest
+*.pyi
+
+# ── SIP 4 源码生成文件（ext/sip） ──
+ext/sip/configure.py
+ext/sip/sipgen/lexer.c
+ext/sip/sipgen/parser.c
+ext/sip/sipgen/parser.h
+ext/sip/sipgen/sip.h
+ext/sip/siplib/sip.h
+ext/sip/siplib/siplib.c
+ext/sip/siplib/siplib.sbf
+
+# ── IDE / 编辑器 ──
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ── OS ──
+.DS_Store
+Thumbs.db
+
+# ── 本地构建环境配置 ──
+*.bat.local
+*.env.local

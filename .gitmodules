@@ -1,0 +1,6 @@
+[submodule "ext/sip"]
+	path = ext/sip
+	url = https://github.com/Python-SIP/sip.git
+[submodule "ext/winflexbison"]
+	path = ext/winflexbison
+	url = https://github.com/lexxmark/winflexbison.git
