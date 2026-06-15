@@ -395,12 +395,31 @@ class SipPatternEngine:
         self.sip_class_names = set(bindings_db.get("classes", {}).keys())
         self.sip_classes = bindings_db.get("classes", {})
 
+        # TODO 跟踪系统 — 收集需要人工审查的项
+        self.todos: List[str] = []
+
         # 将完全限定名映射到短名
         self.short_classes: Dict[str, dict] = {}
         for fqn, info in self.classes.items():
             short = fqn.split("::")[-1]
             if short not in self.short_classes:
                 self.short_classes[short] = info
+
+    def _add_todo(self, msg: str):
+        """添加需要人工审查的 TODO 项。"""
+        if msg not in self.todos:
+            self.todos.append(msg)
+
+    def _get_todo_block(self) -> str:
+        """生成 TODO 注释块。"""
+        if not self.todos:
+            return ""
+        lines = ["//"]
+        lines.append("// ! AUTO-GENERATION NOTES (review required):")
+        for t in self.todos:
+            lines.append(f"//   - {t}")
+        lines.append("//")
+        return "\n".join(lines)
 
     def analyze_class(self, class_name: str) -> dict:
         """全面分析一个类的所有 SIP 模式。"""
@@ -456,12 +475,27 @@ class SipPatternEngine:
 
     def generate_full_sip(self, class_name: str, level: str = "L3") -> Optional[str]:
         """为缺失的类生成完整的 SIP 绑定代码，包含所有模式。"""
+        self.todos = []  # 重置每个类的 TODO
+
         cls_info = self.short_classes.get(class_name, {})
         if not cls_info:
             return None
 
         patterns = self.analyze_class(class_name)
         all_methods = cls_info.get("methods", []) + cls_info.get("static_methods", [])
+
+        # TODO: flag patterns requiring manual review
+        if patterns.get("c_array_patterns"):
+            c_arr_list = list(patterns["c_array_patterns"].keys())
+            self._add_todo(f"C-array→Python list: {', '.join(c_arr_list)} — verify %MethodCode element type conversions")
+        if patterns.get("out_params_by_sig"):
+            out_list = list(patterns["out_params_by_sig"].keys())[:5]
+            out_str = ", ".join(f"{mn}({np}p)" for mn, np, ts in out_list)
+            self._add_todo(f"/Out/ params: {out_str} — verify heuristic detection")
+        if patterns.get("subclass_rtti"):
+            self._add_todo("%ConvertToSubClassCode: subclass list may be incomplete, check all instantiable subclasses")
+        if patterns.get("sip_list_inputs"):
+            self._add_todo("SIP_PYLIST input params: need %MethodCode for FbxArray<->list conversion")
 
         # 解析基类
         bases = cls_info.get("bases", [])
@@ -484,6 +518,11 @@ class SipPatternEngine:
         lines = []
         lines.append(class_decl)
         lines.append("{")
+
+        # TODO 注释块
+        todo_block = self._get_todo_block()
+        if todo_block:
+            lines.append(todo_block)
 
         # 枚举
         for enum in cls_info.get("enums", []):
@@ -544,6 +583,12 @@ class SipPatternEngine:
         ret_orig = m.get("return_type", "void").strip()
         ret_clean = ret_orig.rstrip("*& ")
 
+        # TODO: detect lossy type mappings
+        if "::" in ret_orig and ret_orig.split("::")[0] != class_name:
+            self._add_todo(f"method '{name}': external nested type '{ret_orig}' mapped to int, verify")
+        if "void*" in ret_orig:
+            self._add_todo(f"method '{name}': void* return type needs %MethodCode wrapper")
+
         # 检测是否为 C 数组指针返回模式
         c_array_info = patterns.get("c_array_patterns", {}).get(name)
 
@@ -568,10 +613,14 @@ class SipPatternEngine:
                 ptype_short = ptype.rstrip("& ").strip()
                 params.append(f"{ptype_short} {pname} /Out/")
             elif ptype.startswith("FbxArray<"):
-                # FbxArray → SIP_PYLIST
                 params.append(f"SIP_PYLIST {pname}")
+                self._add_todo(f"'{name}': FbxArray<T> param '{pname}' needs %MethodCode")
             elif ptype in ("char*", "char *"):
                 params.append(f"const char* {pname}")
+                self._add_todo(f"'{name}': char*→const char* — if used as output, needs %MethodCode")
+            elif "void*" in ptype:
+                params.append(f"void* {pname}")
+                self._add_todo(f"'{name}': void* param needs %MethodCode wrapper")
             elif ptype == "const char*":
                 params.append(f"const char* {pname}")
             else:
