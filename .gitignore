@@ -16,17 +16,14 @@ compile.bat
 *.exp
 *.obj
 *.manifest
-*.pyi
+build/*.pyi
 
-# ── SIP 4 源码生成文件（ext/sip） ──
-ext/sip/configure.py
-ext/sip/sipgen/lexer.c
-ext/sip/sipgen/parser.c
-ext/sip/sipgen/parser.h
-ext/sip/sipgen/sip.h
-ext/sip/siplib/sip.h
-ext/sip/siplib/siplib.c
-ext/sip/siplib/siplib.sbf
+# ── 本地配置 ──
+fbx_config.json
+
+# ── OS ──
+.DS_Store
+Thumbs.db
 
 # ── IDE / 编辑器 ──
 .vs/
@@ -35,10 +32,11 @@ ext/sip/siplib/siplib.sbf
 *.swp
 *.swo
 
-# ── OS ──
-.DS_Store
-Thumbs.db
-
 # ── 本地构建环境配置 ──
 *.bat.local
 *.env.local
+
+# ── AI Agent / 文档 ──
+CLAUDE.md
+AGENTS.md
+docs/

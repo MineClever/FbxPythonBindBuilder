@@ -1,0 +1,18 @@
+# Generated from configure.py / build.py prepare
+Makefile
+*.pyc
+__pycache__/
+compile.bat
+sipconfig.py
+sipgen/Makefile
+sipgen/*.o
+sipgen/sip.h.in
+sipgen/sip.exe
+siplib/Makefile
+siplib/*.o
+siplib/sip.h
+siplib/sip.h.in
+siplib/siplib.c
+siplib/siplib.sbf
+siplib/sip.pyd
+siplib/sip.lib

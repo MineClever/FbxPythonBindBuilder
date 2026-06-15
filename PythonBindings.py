@@ -1,4 +1,5 @@
-import os, sys, shutil,re,time
+#coding=utf-8
+import os, sys, shutil, re, time
 import platform
 import multiprocessing
 import subprocess
@@ -8,24 +9,102 @@ WINDOWS_PLATFORM = (platform.system() == 'Windows' or platform.system() == "Micr
 
 # Python module extension
 SIP_MODULE_EXT     = '.pyd' if WINDOWS_PLATFORM else '.so'
-SIP_MODULE_NAME    = 'fbxsip' # make sure we use a fully qualified private sip module
-SIP_PRIVATE_MODULE = []       # if using Sip >= 4.19.9 must add -n <name> at the call of sip.exe
+SIP_MODULE_NAME    = 'fbxsip'
+SIP_PRIVATE_MODULE = []
 
 EXTRA_INCLUDE_DIRS     = []
 EXTRA_INCLUDE_DIRS_MAC = []
 EXTRA_LIBS_DIR         = []
 EXTRA_STATIC_LIBS      = []
 EXTRA_LIBS             = []
-SIZE_T_AS_ULONG        = None # This one is set ONLY if the Python interpreter is 3.4 or less and
-                              # will tell sip compiler to typedef size_t as an 'unsigned long' instead of 'unsigned long long'
-                              # which is the default that must be used when building x64
+SIZE_T_AS_ULONG        = None
 
-# link with FBX SDK library built with VisualStudio 2015 by default
-vcCompiler = "vc140"
-vsCompiler = "vs2019"
+# ---- Visual Studio auto-detection ----
+# Maps VS year -> (vsCompiler folder name, vcCompiler prefix, vcvars env var)
+VS_YEAR_MAP = {
+    '2026': ('vs2026', 'vc180', 'VS180COMNTOOLS'),
+    '2025': ('vs2025', 'vc170', 'VS170COMNTOOLS'),
+    '2024': ('vs2024', 'vc170', 'VS170COMNTOOLS'),
+    '2023': ('vs2023', 'vc170', 'VS170COMNTOOLS'),
+    '2022': ('vs2022', 'vc143', 'VS170COMNTOOLS'),
+    '2019': ('vs2019', 'vc142', 'VS160COMNTOOLS'),
+    '2017': ('vs2017', 'vc141', 'VS150COMNTOOLS'),
+    '2015': ('vs2015', 'vc140', 'VS140COMNTOOLS'),
+}
 
-# vsPlafrom override the default detection that configure.py performs
-# If you change it, make sure that configure.py support it!
+def detect_vs():
+    """Detect the latest Visual Studio installation.
+    Returns (vsCompiler, vcCompiler, vsYear) or raises RuntimeError."""
+    # 1) vswhere.exe (VS 2017+)
+    vswhere_candidates = [
+        r'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe',
+        r'C:\Program Files\Microsoft Visual Studio\Installer\vswhere.exe',
+    ]
+    for vspath in vswhere_candidates:
+        if os.path.exists(vspath):
+            try:
+                result = subprocess.run(
+                    [vspath, '-latest', '-format', 'json', '-products', '*'],
+                    capture_output=True, text=True, timeout=15)
+                if result.returncode == 0:
+                    import json
+                    data = json.loads(result.stdout)
+                    if data:
+                        ver_str = data[0].get('installationVersion', '')
+                        major_ver = ver_str.split('.')[0] if ver_str else ''
+                        # major_ver 17 -> 2022, 16 -> 2019, 15 -> 2017
+                        vs_year_map_rev = {'17': '2022', '16': '2019', '15': '2017'}
+                        if major_ver in vs_year_map_rev:
+                            year = vs_year_map_rev[major_ver]
+                        elif major_ver.isdigit():
+                            year = str(2010 + int(major_ver))
+                        else:
+                            year = '2022'
+                        if year in VS_YEAR_MAP:
+                            vs, vc, _ = VS_YEAR_MAP[year]
+                            return vs, vc, year
+            except Exception:
+                pass
+
+    # 2) Environment variables
+    for year in sorted(VS_YEAR_MAP.keys(), reverse=True):
+        vs, vc, env_var = VS_YEAR_MAP[year]
+        if os.getenv(env_var):
+            return vs, vc, year
+
+    # 3) Registry (SxS)
+    if WINDOWS_PLATFORM:
+        try:
+            import winreg
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                 r'SOFTWARE\Microsoft\VisualStudio\SxS\VS7')
+            i = 0
+            while True:
+                try:
+                    ver, path, t = winreg.EnumValue(key, i)
+                    major = ver.split('.')[0]
+                    vm = {'17': '2022', '16': '2019', '15': '2017', '14': '2015'}
+                    year = vm.get(major)
+                    if year and year in VS_YEAR_MAP and os.path.isdir(path):
+                        vs, vc, _ = VS_YEAR_MAP[year]
+                        return vs, vc, year
+                    i += 1
+                except WindowsError:
+                    break
+        except Exception:
+            pass
+
+    raise RuntimeError("Cannot detect Visual Studio. Make sure VS 2017+ is installed.")
+
+# Auto-detect VS
+try:
+    vsCompiler, vcCompiler, _ = detect_vs()
+except RuntimeError as e:
+    print("WARNING: " + str(e))
+    print("         Fallback to vs2019/vc140.")
+    vsCompiler = "vs2019"
+    vcCompiler = "vc140"
+
 vsPlatform = "win32-msvc%s" % (vsCompiler.replace('vs', ''))
 
 # default supported python modules.
@@ -206,15 +285,74 @@ def Clean(python_dir):
 
 
 def vcvars(platform_tag):
-    prefix = vcCompiler.replace('vc', 'VS')
-    vc_common_tool_dir = os.path.expandvars('$'+prefix+'COMNTOOLS') #"${VS140COMNTOOLS}"
-    # VS140COMNTOOLS=C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\Common7\Tools
-    # TO : C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\VC\Auxiliary\Build
-    if platform_tag == 'FBX_X64':
-        result = os.path.normpath(os.path.join(vc_common_tool_dir, '../../VC/Auxiliary/Build/vcvars64.bat'))
-    else:
-        result = os.path.normpath(os.path.join(vc_common_tool_dir, '../../VC/Auxiliary/Build/vcvars32.bat'))
-    return result
+    """Locate vcvars64.bat via vswhere -find, then fall back to env vars."""
+    tag_suffix = '64' if platform_tag == 'FBX_X64' else '32'
+    vcvars_name = 'vcvars' + tag_suffix + '.bat'
+
+    # 1) vswhere -find (most reliable, VS 2017+)
+    for root in [
+        r'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe',
+        r'C:\Program Files\Microsoft Visual Studio\Installer\vswhere.exe',
+    ]:
+        if os.path.exists(root):
+            try:
+                # Use forward slashes to avoid \b being interpreted as backspace
+                result = subprocess.run(
+                    [root, '-latest', '-find', 'VC/Auxiliary/Build/' + vcvars_name,
+                     '-products', '*'],
+                    capture_output=True, text=True, timeout=15)
+                if result.returncode == 0:
+                    lines = [l.strip() for l in result.stdout.strip().splitlines() if l.strip()]
+                    for line in lines:
+                        if os.path.isfile(line):
+                            log("  VS vcvars: %s" % line)
+                            return line
+            except Exception:
+                pass
+
+    # 2) vswhere JSON: enumerate ALL installations, prefer non-BuildTools
+    for root in [
+        r'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe',
+        r'C:\Program Files\Microsoft Visual Studio\Installer\vswhere.exe',
+    ]:
+        if os.path.exists(root):
+            try:
+                result = subprocess.run(
+                    [root, '-format', 'json', '-products', '*'],
+                    capture_output=True, text=True, timeout=15)
+                if result.returncode == 0:
+                    import json
+                    data = json.loads(result.stdout)
+                    # Sort: non-BuildTools first, then BuildTools
+                    data.sort(key=lambda x:
+                        1 if 'BuildTools' in x.get('catalog', {}).get('productDisplayName', '') else 0)
+                    for inst in data:
+                        inst_path = inst.get('installationPath', '')
+                        if inst_path:
+                            for cand in [
+                                os.path.join(inst_path, 'VC', 'Auxiliary', 'Build', vcvars_name),
+                            ]:
+                                cand = os.path.normpath(cand)
+                                if os.path.isfile(cand):
+                                    log("  VS vcvars: %s" % cand)
+                                    return cand
+            except Exception:
+                pass
+
+    # 3) Env var search
+    for var in ['VS170COMNTOOLS', 'VS160COMNTOOLS', 'VS150COMNTOOLS', 'VS140COMNTOOLS']:
+        d = os.environ.get(var, '')
+        if d:
+            for cand in [
+                os.path.join(d, '..', '..', 'VC', 'Auxiliary', 'Build', vcvars_name),
+            ]:
+                cand = os.path.normpath(cand)
+                if os.path.isfile(cand):
+                    log("  VS vcvars: %s" % cand)
+                    return cand
+
+    log("WARNING: Cannot locate %s - nmake may not be available" % vcvars_name)
+    return ''
 
 
 def osarch(platform_tag):
@@ -293,6 +431,158 @@ def GetSipVersionFromConfig(sipconfig):
     return version
 
 
+def _winflexbison_dir():
+    """Locate the winflexbison binary directory.
+    Returns (path_to_bin_dir, True if freshly built) or (None, False)."""
+    candidates = []
+    script_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+    for base in [script_dir, os.path.join(script_dir, 'ext')]:
+        for variant in [('bin', 'Release'), ('build', 'Debug')]:
+            p = os.path.normpath(os.path.join(base, 'winflexbison', variant[0], variant[1]))
+            if p not in candidates:
+                candidates.append(p)
+    for c in candidates:
+        if os.path.isdir(c) and os.path.isfile(os.path.join(c, 'win_flex.exe')):
+            return c, False
+    return None, False
+
+
+def _build_winflexbison():
+    """Build winflexbison from source using CMake + MSVC if binaries missing."""
+    script_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+    wfb_src = os.path.join(script_dir, 'ext', 'winflexbison')
+    if not os.path.isfile(os.path.join(wfb_src, 'CMakeLists.txt')):
+        return False
+
+    # Check output dir
+    out_dir = os.path.join(wfb_src, 'bin', 'Release')
+    if os.path.isfile(os.path.join(out_dir, 'win_flex.exe')):
+        return True  # Already built
+
+    log("  Building winflexbison from source...")
+
+    # Locate VS generator (detect_vs returns (vsCompiler, vcCompiler, year_string))
+    _, _, vs_year = detect_vs()
+    gen_map = {'2022': 'Visual Studio 17 2022', '2019': 'Visual Studio 16 2019',
+               '2017': 'Visual Studio 15 2017'}
+    generator = gen_map.get(vs_year, 'Visual Studio 17 2022')
+
+    build_dir = os.path.join(wfb_src, 'CMakeBuild')
+    if not os.path.isdir(build_dir):
+        os.makedirs(build_dir)
+
+    # Find cmake
+    cmake_exe = None
+    for candidate in [r'C:\Program Files\CMake\bin\cmake.exe',
+                      r'C:\Program Files (x86)\CMake\bin\cmake.exe']:
+        if os.path.isfile(candidate):
+            cmake_exe = candidate
+            break
+    if not cmake_exe:
+        cmake_exe = 'cmake'
+
+    try:
+        log("  cmake -G \"%s\" .." % generator)
+        r1 = subprocess.call([cmake_exe, '-G', generator, wfb_src], cwd=build_dir,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r1 != 0:
+            log("  WARNING: cmake configuration failed (exit %d)" % r1)
+            return False
+
+        log("  cmake --build . --config Release --target package")
+        r2 = subprocess.call([cmake_exe, '--build', '.', '--config', 'Release',
+                               '--target', 'package'],
+                              cwd=build_dir,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r2 != 0:
+            log("  WARNING: cmake build failed (exit %d)" % r2)
+            return False
+
+        log("  winflexbison built: %s" % out_dir)
+        return os.path.isfile(os.path.join(out_dir, 'win_flex.exe'))
+    except Exception as e:
+        log("  WARNING: cmake build exception: %s" % e)
+        return False
+
+
+def _prepare_sip_sources(sip_dir):
+    """Ensure SIP source tree has generated files (configure.py, lexer.c, parser.c).
+    Configuration file configure.py is required by the build system; if missing,
+    it is generated via build.py prepare (requires flex/bison for lexer/parser).
+    The intermediate siplib/sip.h.in is always generated from sip.h.in.in if needed,
+    even when configure.py already exists."""
+    configpy = os.path.join(sip_dir, 'configure.py')
+    has_configure = os.path.exists(configpy)
+
+    # Always generate siplib/sip.h.in from sip.h.in.in if missing.
+    # configure.py itself needs siplib/sip.h.in to exist.
+    sip_h_in_in = os.path.join(sip_dir, 'siplib', 'sip.h.in.in')
+    sip_h_in = os.path.join(sip_dir, 'siplib', 'sip.h.in')
+    if os.path.exists(sip_h_in_in) and not os.path.exists(sip_h_in):
+        log("  Generating siplib/sip.h.in from sip.h.in.in...")
+        try:
+            with open(sip_h_in_in) as f:
+                content = f.read()
+            content = content.replace('@RM_HEXVERSION@', '041308')
+            content = content.replace('@RM_RELEASE@', '4.19.8')
+            with open(sip_h_in, 'w') as f:
+                f.write(content)
+        except Exception as e:
+            log("  WARNING: failed to generate sip.h.in: %s" % e)
+
+    if has_configure:
+        return True  # Already prepared, sip.h.in was regenerated above
+
+    prepare_script = os.path.join(sip_dir, 'build.py')
+    if not os.path.exists(prepare_script):
+        log("  WARNING: SIP sources not prepared (no configure.py or build.py)")
+        return False
+
+    # 2. Try to locate flex/bison (winflexbison submodule or TOOL_PATH)
+    flex_ready = False
+    if WINDOWS_PLATFORM:
+        # Check if flex already available (e.g. via TOOL_PATH in batch script)
+        for p in os.environ.get('PATH', '').split(os.pathsep):
+            if os.path.isfile(os.path.join(p, 'flex.exe')) or os.path.isfile(os.path.join(p, 'flex')):
+                flex_ready = True
+                break
+        if not flex_ready:
+            wfb_dir, _ = _winflexbison_dir()
+            if not wfb_dir:
+                # Build from source if pre-built binaries not found
+                if _build_winflexbison():
+                    wfb_dir, _ = _winflexbison_dir()
+
+            if wfb_dir:
+                log("  winflexbison: %s" % wfb_dir)
+                os.environ['PATH'] = wfb_dir + os.pathsep + os.environ.get('PATH', '')
+                helper_dir = os.path.join(sip_dir, '.flex_bison_wrappers')
+                if not os.path.isdir(helper_dir):
+                    os.mkdir(helper_dir)
+                for wrapper, target in [('flex.bat', 'win_flex.exe'), ('bison.bat', 'win_bison.exe')]:
+                    wrapper_path = os.path.join(helper_dir, wrapper)
+                    target_path = os.path.join(wfb_dir, target)
+                    if not os.path.exists(wrapper_path) and os.path.exists(target_path):
+                        with open(wrapper_path, 'w') as f:
+                            f.write('@echo off\n"%s" %%*\n' % target_path)
+                os.environ['PATH'] = helper_dir + os.pathsep + os.environ['PATH']
+                flex_ready = True
+
+        if not flex_ready:
+            log("  WARNING: flex/bison not found in PATH or winflexbison; build.py prepare may fail")
+    else:
+        flex_ready = True
+
+    # 3. Run build.py prepare
+    log("RUN PREPARE      : %s" % prepare_script)
+    ret = subprocess.call([sys.executable, prepare_script, 'prepare', '--quiet'],
+                          cwd=sip_dir, shell=False)
+    if ret != 0:
+        log("WARNING: build.py prepare exit code %d" % ret)
+        return os.path.exists(configpy)
+    return True
+
+
 def BuildSipModule(python_dir, build_dir, platform_tag, define_sip_module):
     # --------------------------------------
     # compile sip
@@ -302,7 +592,7 @@ def BuildSipModule(python_dir, build_dir, platform_tag, define_sip_module):
     log("")
     log("-=[ Build SIP Module ]=-")
     log("")
-      
+
     sip_module_name = ''
     if define_sip_module:
         sip_module_name = ' --sip-module='+SIP_MODULE_NAME
@@ -312,6 +602,11 @@ def BuildSipModule(python_dir, build_dir, platform_tag, define_sip_module):
 
     os.chdir(sip_dir)
     log("CURRENT DIR      : %s" % sip_dir)
+
+    # ---- Prepare SIP source (generate configure.py, lexer.c, parser.c) ----
+    _prepare_sip_sources(sip_dir)
+
+    # ---- Run configure.py ----
     command = '"' + sys.executable + '"' + ' configure.py ' + sip_module_name + \
               ' -b ' + build_dir + ' -d ' + python_dir + \
               ' ' + osarch(platform_tag) + ' -e ' + build_dir
@@ -320,19 +615,58 @@ def BuildSipModule(python_dir, build_dir, platform_tag, define_sip_module):
     os.system(command)
 
     if WINDOWS_PLATFORM:
+        vc = vcvars(platform_tag)
+
+        # Ensure configure.py's generated files exist before running nmake.
+        # configure.py patches siplib/sip.h, siplib/siplib.c from .in templates
+        # during its patch_files() step.  If these files are missing (e.g. after
+        # git clean -fdX removed gitignored build artifacts), re-run patch_files
+        # logic to regenerate them.
+        missing = []
+        for required in ['siplib', 'sip.h'], ['siplib', 'siplib.c'], ['siplib', 'siplib.sbf']:
+            fn = os.path.join(sip_dir, required[0], required[1])
+            if not os.path.isfile(fn):
+                missing.append(fn)
+        if missing:
+            log("  Regenerating configure.py output files after clean...")
+            # Re-run configure.py with minimal flags to regenerate patched files
+            cmd2 = ('"' + sys.executable + '" configure.py'
+                    ' -b "' + build_dir + '" -d "' + build_dir + '"'
+                    ' -e "' + build_dir + '"')
+            ret = os.system(cmd2)
+            if ret != 0:
+                log("  WARNING: configure.py regeneration failed")
+            # Verify files appeared
+            still_missing = [fn for fn in missing if not os.path.isfile(fn)]
+            if still_missing:
+                log("  WARNING: some generated files still missing: %s" % still_missing)
+
         bat_file = open('compile.bat', 'w')
         bat_file.write('@echo off\n')
-        bat_file.write('call "' + vcvars(platform_tag) + '"\n')
+        if vc and os.path.isfile(vc):
+            bat_file.write('call "' + vc + '"\n')
+        else:
+            bat_file.write('REM vcvars not found, hoping nmake is in PATH\n')
         bat_file.write('set CL=/MP\n')
-        bat_file.write('nmake clean\n')
-        bat_file.write('nmake\n')
-        bat_file.write('nmake install\n')
+        # Build sipgen first, then siplib — each via its own Makefile directly
+        # to avoid issues with the top-level Makefile's sub-make delegation.
+        bat_file.write('cd sipgen\n')
+        bat_file.write('nmake /nologo clean\n')
+        bat_file.write('nmake /nologo\n')
+        bat_file.write('nmake /nologo install\n')
+        bat_file.write('cd ..\n')
+        bat_file.write('cd siplib\n')
+        bat_file.write('nmake /nologo clean\n')
+        bat_file.write('nmake /nologo\n')
+        bat_file.write('nmake /nologo install\n')
+        bat_file.write('cd ..\n')
+        bat_file.write('REM Copy sipconfig.py and sipdistutils.py to build dir\n')
+        bat_file.write('copy /y sipconfig.py "' + build_dir + '"\\sipconfig.py\n')
+        bat_file.write('copy /y "' + sip_dir + '"\\sipdistutils.py "' + build_dir + '"\\sipdistutils.py\n')
         bat_file.close()
-        log("RUN BATCH        : %s" % command)
-        log("RUN BATCH        : %s" % 'nmake clean')
-        log("RUN BATCH        : %s" % 'nmake')
-        log("RUN BATCH        : %s" % 'nmake install')
-        subprocess.call('compile.bat', shell=True)
+        compile_bat = os.path.join(os.getcwd(), 'compile.bat')
+        log("COMPILE.BAT      : %s" % compile_bat)
+        subprocess.call(compile_bat, shell=True)
     else:
         log("RUN COMMAND    : %s" % 'make clean')
         subprocess.call('make clean', shell=True)
@@ -433,6 +767,39 @@ def main(args):
             if 'FBXSDK_LIBS_64_FOLDER' in os.environ:
                 libPath = os.environ['FBXSDK_LIBS_64_FOLDER']
 
+        # Fallback if the exact vsCompiler directory doesn't exist in the FBX SDK:
+        # scan for the latest available VS lib directory instead.
+        if not os.path.isdir(libPath):
+            lib_dir = os.path.join(fbxsdkRootPath, 'lib')
+            if os.path.isdir(lib_dir):
+                # 1) Try flat 'x64/release/' layout (FBX SDK 2020.3.x+, no VS subfolder)
+                flat_dirs = {
+                    'FBX_X64': ('x64', 'release'),
+                    'FBX_X86': ('x86', 'release'),
+                }
+                flat_sub, flat_build = flat_dirs.get(platform_tag, ('x64', 'release'))
+                flat_path = os.path.join(lib_dir, flat_sub, flat_build)
+                if os.path.isdir(flat_path):
+                    warn = "WARNING: FBX SDK lib path '%s' not found.\n" % libPath
+                    warn += "         Falling back to flat layout '%s'." % flat_path
+                    log(warn)
+                    libPath = flat_path
+                else:
+                    # 2) Scan for highest available VS version directory (older FBX SDK)
+                    available = sorted(
+                        [d for d in os.listdir(lib_dir) if re.match(r'^vs\d{4}$', d)],
+                        reverse=True
+                    )
+                    if available:
+                        fallback_vs = available[0]
+                        warn = "WARNING: FBX SDK lib path '%s' not found.\n" % libPath
+                        warn += "         Falling back to '%s' (highest available in FBX SDK)." % fallback_vs
+                        log(warn)
+                    if platform_tag == "FBX_X86":
+                        libPath = os.path.join(fbxsdkRootPath, 'lib', fallback_vs, 'x86', 'Release')
+                    else:
+                        libPath = os.path.join(fbxsdkRootPath, 'lib', fallback_vs, 'x64', 'Release')
+
         EXTRA_LIBS_DIR = [libPath]
         EXTRA_LIBS = ["libfbxsdk-md", "zlib-md", "libxml2-md", "Advapi32", "Wininet"]
 
@@ -487,9 +854,17 @@ def main(args):
             PrintError("Missing definition of environment variable SIP_ROOT")
 
         sipRootPath = os.path.normpath(os.environ["SIP_ROOT"])
+        if not os.path.exists(sipRootPath):
+            PrintError("SIP_ROOT directory not found: %s" % sipRootPath)
         configpy = os.path.join(sipRootPath, 'configure.py')
-        if not os.path.exists(sipRootPath) or not FbxUtils.FileExist(configpy):
-            PrintError("Unable to locate sip sources in %s. Install them before running the script" % (sipRootPath))
+        if not FbxUtils.FileExist(configpy):
+            # Auto-generate configure.py (and lexer.c/parser.c) via build.py prepare
+            log("SIP configure.py not found - running build.py prepare...")
+            if not _prepare_sip_sources(sipRootPath):
+                PrintError("build.py prepare failed - cannot generate configure.py in %s" % sipRootPath)
+            if not FbxUtils.FileExist(configpy):
+                PrintError("build.py prepare completed but configure.py still missing in %s" % sipRootPath)
+            log("build.py prepare completed successfully")
 
         sip_ver = GetSipVersionFromFile(configpy)
         sip_module_define = True
@@ -581,10 +956,12 @@ def main(args):
         command = " ".join(['"' + config.sip_bin + '"',
                             SIP_PRIVATE_MODULE[0], SIP_PRIVATE_MODULE[1],
                             "-o", tag(platform_tag), "-c", build_dir, "-b", sbf_fn,
+                            "-y", os.path.join(build_dir, "fbx.pyi"),
                             "-I", includes, module_sip])
     else:
         command = " ".join(['"' + config.sip_bin + '"',
                         "-o", tag(platform_tag), "-c", build_dir, "-b", sbf_fn,
+                        "-y", os.path.join(build_dir, "fbx.pyi"),
                         "-I", includes,
                        module_sip])
     log("  RUN COMMAND       : %s" % command)
@@ -624,13 +1001,18 @@ def main(args):
     log("CURRENT DIR         : %s" % build_dir)
     
     if WINDOWS_PLATFORM:
-        bat_file = open('compile.bat', 'w')
+        vc = vcvars(platform_tag)
+        compile_bat = os.path.join(os.getcwd(), 'compile.bat')
+        bat_file = open(compile_bat, 'w')
         bat_file.write('@echo off\n')
-        bat_file.write('call "' + vcvars(platform_tag) + '"\n')
+        if vc and os.path.isfile(vc):
+            bat_file.write('call "' + vc + '"\n')
+        else:
+            bat_file.write('REM vcvars not found, hoping nmake is in PATH\n')
         bat_file.write('set CL=/MP\n')
         bat_file.write('nmake\n')
         bat_file.close()
-        subprocess.call('compile.bat', shell=True)
+        subprocess.call(compile_bat, shell=True)
     else:
         os.system('make -j '+str(multiprocessing.cpu_count()))
 
@@ -653,6 +1035,10 @@ def main(args):
 
     shutil.copyfile(os.path.join(build_dir, 'fbx' + SIP_MODULE_EXT), os.path.join(sdk_lib_dir, 'fbx' + SIP_MODULE_EXT))
     shutil.copyfile(os.path.join(fbx_wrapper_dir,"common/FbxCommon.py"), os.path.join(sdk_lib_dir, "FbxCommon.py"))
+    pyi_src = os.path.join(build_dir, 'fbx.pyi')
+    if os.path.isfile(pyi_src):
+        shutil.copyfile(pyi_src, os.path.join(sdk_lib_dir, 'fbx.pyi'))
+        log("  .pyi stub generated: fbx.pyi")
 
     os.chdir(python_dir)
 
