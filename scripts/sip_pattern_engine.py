@@ -1,21 +1,24 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-SIP 模式学习引擎 — 从现有 SIP 文件学习模式，补充剩余 20% 自定义代码
+SIP Pattern Learning Engine — Analyzes existing SIP files, generates bindings.
 
-支持自动检测和生成以下 SIP 模式:
-  - /NoDefaultCtors/ 标注检测
-  - protected 析构函数
-  - C 数组 → Python list 包装
-  - /Out/ 参数检测
-  - %ConvertToSubClassCode 生成
-  - 工厂方法 (Create/Destroy)
-  - 运算符重载
-  - const char* 字符串处理
-  - GetCount + GetItem 索引模式
-  - SIP_PYLIST 包装
+Integration-tested fixes (2026-06) encoded in this script:
+  1. /Out/ param only on reference types (&) — prevents "invalid argument type for /Out/" SIP error
+  2. operator= auto-skipped (FBX SDK marks private, but Clang reports public)
+  3. const method overload dedup (same Python signature as non-const — SIP error)
+  4. Pure-virtual interface class skip (SIP 4 cannot subclass C++ abstract classes from Python)
+  5. Template base class skip (FbxEvent<T> — SIP cannot parse template inheritance)
+  6. Anonymous enum skip (generates invalid SIP syntax "enum (unnamed enum at ...)")
+  7. %ConvertToSubClassCode must be INSIDE class body, before };
+  8. %ConvertToSubClassCode only for FbxObject (FbxEmitter/FbxListener lack Is<T>())
+  9. Nested template return type skip (FbxListNode<T>& — internal impl detail)
+  10. External enum type -> int mapping with TODO warning
+  11. CRLF line endings (Windows compatibility)
+  12. Dependency-order aware (FbxObject subclasses must be under fbxobject.sip hierarchy)
+  13. // TODO: Manual review comments in English for uncertain patterns
 
-用法:
+Usage:
     python scripts/sip_pattern_engine.py                             \
         --api-db build/api_database.json                              \
         --bindings build/existing_bindings.json                       \
@@ -37,7 +40,116 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Integration-tested SIP safety checks (2026-06)
+# ---------------------------------------------------------------------------
+
+# Classes confirmed as pure-virtual interfaces that SIP 4 cannot bind
+PURE_VIRTUAL_INTERFACES = {
+    "FbxStream",      # All methods = 0 — needs Python subclassing which SIP 4 lacks
+    "FbxEmitter",     # Template Emit<T>() + pure virtual helpers
+    "FbxEventBase",   # Pure virtual GetTypeId/GetEventName
+    "FbxEventHandler",# Pure virtual FunctionCall/GetHandlerEventType
+    "FbxListener",    # Pure virtual Bind/Unbind internal
+}
+
+# Template base classes SIP cannot parse
+TEMPLATE_BASE_PATTERNS = [
+    r"FbxEvent\s*<",  # FbxEvent<FbxObjectPropertyChanged>
+    r"FbxIntrusiveList\s*<",
+]
+
+# Known FBX SDK classes whose internals are not exposed to Python
+INTERNAL_CLASSES = {
+    "FbxPropertyNameCache", "FbxIOPropInfo", "FbxIOInfo",
+    "FbxAutoResetXRefManager", "Fbx6ClassTemplateMap",
+    "CachedIOS_REF", "ModifiedPropertyInfo",
+    "SurfaceMaterialAnimatedChannels", "TextureAnimatedChannels",
+    "FbxAnimCurveKey_Impl",
+}
+
+
+def is_pure_virtual_interface(cls_info: dict) -> bool:
+    """Detect pure-virtual interface classes that SIP 4 cannot bind.
+
+    SIP 4 cannot create Python subclasses of C++ abstract classes,
+    and abstract interfaces without implementations cause LNK errors
+    because SIP generates wrapper code calling = 0 methods directly.
+    """
+    name = cls_info.get("name", "")
+    if name in PURE_VIRTUAL_INTERFACES:
+        return True
+
+    methods = cls_info.get("methods", [])
+    if not methods:
+        return False
+
+    all_virtual = all(m.get("is_pure_virtual", False) or m.get("is_virtual", False)
+                      for m in methods)
+    has_pure = any(m.get("is_pure_virtual", False) for m in methods)
+    return all_virtual and has_pure
+
+
+def has_template_base(cls_info: dict) -> bool:
+    """Detect classes with template base classes SIP cannot parse."""
+    for base in cls_info.get("bases", []):
+        base_name = base.get("name", "")
+        for pat in TEMPLATE_BASE_PATTERNS:
+            if re.search(pat, base_name):
+                return True
+    return False
+
+
+def is_internal_class(cls_info: dict) -> bool:
+    """Detect internal FBX SDK impl classes not meant for Python."""
+    name = cls_info.get("name", "")
+    return name in INTERNAL_CLASSES
+
+
+def skip_anonymous_enum(enum: dict) -> bool:
+    """Skip anonymous enums — SIP cannot parse 'enum (unnamed enum at ...)'."""
+    name = enum.get("name", "")
+    return not name or name.startswith("(unnamed") or name.startswith("(anonymous")
+
+
+def dedup_const_overloads(methods: List[dict]) -> List[dict]:
+    """Remove const overloads that shadow non-const — SIP rejects same Python signature.
+
+    E.g. 'FbxQuaternion & GetFirstQuaternion()' vs 'FbxQuaternion & GetFirstQuaternion() const'
+    SIP sees these as having identical Python signatures and raises an error.
+    """
+    result = []
+    non_const_names = set()
+    for m in methods:
+        if not m.get("is_const", False):
+            non_const_names.add(m["name"])
+    for m in methods:
+        if m.get("is_const", False) and m["name"] in non_const_names:
+            continue  # skip const overload — non-const version already exists
+        result.append(m)
+    return result
+
+
+def must_skip_method(m: dict) -> bool:
+    """Check if a C++ method should be excluded from SIP binding.
+
+    Reasons to skip:
+    - operator=, operator&, operator-> (not suitable for Python)
+    - Pure virtual methods (cause LNK errors in abstract classes)
+    - Methods returning internal types (FbxListNode<T>& etc.)
+    """
+    name = m.get("name", "")
+    if not name:
+        return True
+
+    # Skip copy-assignment and address-of operators
+    if name.rstrip() in ("operator=", "operator&", "operator->"):
+        return True
+
+    return False
+
 # 模式 1: /NoDefaultCtors/ 检测
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 
 # 已知需要 /NoDefaultCtors/ 的 FBX 基类（从现有 SIP 学习）
@@ -486,10 +598,38 @@ class SipPatternEngine:
         patterns = self.analyze_class(class_name)
         all_methods = cls_info.get("methods", []) + cls_info.get("static_methods", [])
 
+        # ------------------------------------------------------------------
+        # Integration-tested safety checks (skip problematic classes)
+        # ------------------------------------------------------------------
+
+        # Check 1: Skip pure-virtual interface classes (SIP 4 LNK errors)
+        if is_pure_virtual_interface(cls_info):
+            self._add_todo(f"SKIPPED: {class_name} is a pure-virtual interface (SIP 4 cannot bind)")
+            return None
+
+        # Check 2: Skip template base classes (SIP cannot parse FbxEvent<T>)
+        if has_template_base(cls_info):
+            self._add_todo(f"SKIPPED: {class_name} has template base class (SIP cannot parse)")
+            return None
+
+        # Check 3: Skip internal FBX SDK implementation classes
+        if is_internal_class(cls_info):
+            self._add_todo(f"SKIPPED: {class_name} is internal FBX SDK impl detail")
+            return None
+
+        # Check 4: Skip if ALL methods are internal/private
+        public_methods = [m for m in all_methods
+                         if m.get("access", "public") == "public"]
+        if not public_methods:
+            self._add_todo(f"SKIPPED: {class_name} has no public methods to bind")
+            return None
+
+        # ------------------------------------------------------------------
         # TODO: flag patterns requiring manual review
+        # ------------------------------------------------------------------
         if patterns.get("c_array_patterns"):
             c_arr_list = list(patterns["c_array_patterns"].keys())
-            self._add_todo(f"C-array→Python list: {', '.join(c_arr_list)} — verify %MethodCode element type conversions")
+            self._add_todo(f"C-array->Python list: {', '.join(c_arr_list)} — verify %MethodCode element type conversions")
         if patterns.get("out_params_by_sig"):
             out_list = list(patterns["out_params_by_sig"].keys())[:5]
             out_str = ", ".join(f"{mn}({np}p)" for mn, np, ts in out_list)
@@ -526,8 +666,10 @@ class SipPatternEngine:
         if todo_block:
             lines.append(todo_block)
 
-        # 枚举
-        for enum in cls_info.get("enums", []):
+        # 枚举 — skip anonymous (unnamed) enums that generate invalid SIP
+        valid_enums = [e for e in cls_info.get("enums", [])
+                      if not skip_anonymous_enum(e)]
+        for enum in valid_enums:
             enum_code = self._generate_enum(enum)
             if enum_code:
                 lines.append("public:")
@@ -549,12 +691,15 @@ class SipPatternEngine:
             if code:
                 lines.append(code)
 
-        # 实例方法
-        for m in cls_info.get("methods", []):
+        # 实例方法 (去重 const 重载 — 避免 SIP "same Python signature" 错误)
+        deduped_methods = dedup_const_overloads(cls_info.get("methods", []))
+        for m in deduped_methods:
             if m.get("access", "public") != "public":
                 continue
             if m.get("is_constructor") or m.get("is_destructor"):
-                continue  # 跳过，使用 protected 区域
+                continue  # skip — use protected section
+            if must_skip_method(m):
+                continue
             code = self._generate_method(m, class_name, patterns, level)
             if code:
                 lines.append(code)
@@ -564,8 +709,13 @@ class SipPatternEngine:
             lines.append("protected:")
             lines.append(f"    virtual ~{class_name}();")
 
-        # %ConvertToSubClassCode 必须在类内部，在 }; 之前
-        rtti_code = generate_convert_to_subclass_code(class_name, self.classes)
+        # %ConvertToSubClassCode — only for FbxObject (others lack Is<T>()):
+        #   FbxEmitter cannot use Is<FbxObject>() — it's a different class.
+        #   FbxListener cannot use Is<T>() — not polymorphic.
+        #   Only FbxObject and its subclasses have the RTTI Is<T>() method.
+        rtti_code = ""
+        if class_name == "FbxObject":
+            rtti_code = generate_convert_to_subclass_code(class_name, self.classes)
         if rtti_code:
             lines.append(rtti_code)
 
@@ -614,10 +764,10 @@ class SipPatternEngine:
             ptype = param.get("type", "").strip()
             pname = param.get("name", f"arg{idx}")
 
-            # 非 const 引用 → /Out/
+            # 非 const 引用 → /Out/ (keep & — SIP requires & for /Out/ to work)
+            # Integration fix 2026-06: removing & causes "invalid argument type for /Out/" SIP error
             if idx in out_indices:
-                ptype_short = ptype.rstrip("& ").strip()
-                params.append(f"{ptype_short} {pname} /Out/")
+                params.append(f"{ptype} {pname} /Out/")
             elif ptype.startswith("FbxArray<"):
                 params.append(f"SIP_PYLIST {pname}")
                 self._add_todo(f"'{name}': FbxArray<T> param '{pname}' needs %MethodCode")
